@@ -22,7 +22,9 @@ So this repository builds upstream's releases unchanged, instead of keeping a fo
 runner with upstream's own Linux build steps and publishes it here under the same tag, as
 `xenia_edge_<tag>_linux_aarch64.AppImage`. Releases already published are skipped.
 
-To build now, or a given tag: Actions → Build → Run workflow (`force` replaces an existing release).
+To build now, or a given tag: Actions → Build → Run workflow (`force` replaces an existing release). `march` builds a
+variant compiled for a newer CPU (`-march=armv8.2-a+rcpc+dotprod+fp16`) to compare on a device: it is an artifact of
+the run, never published. Each run's summary counts how the host code does its atomics, outlined or inline (LSE).
 
 `patches/*.patch` are applied with `git apply` before building; a patch that no longer applies fails the build, so a
 new release is never published without it. There is one: the About dialog says the build is this unofficial one and

@@ -17,6 +17,10 @@ on:
         description: Rebuild and replace the release if it already exists
         type: boolean
         default: false
+      march:
+        description: Build a variant with -march=<this> (e.g. armv8.2-a+rcpc+dotprod+fp16) as an artifact, unpublished
+        type: string
+        default: ""
 
 env:
   UPSTREAM: has207/xenia-edge
@@ -31,6 +35,7 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       build: ${{ steps.resolve.outputs.build }}
+      march: ${{ steps.resolve.outputs.march }}
     steps:
       # GitHub disables scheduled workflows after 60 days without repository activity. Enabling the workflow again
       # resets that count, with no commits needed.
@@ -45,13 +50,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
           FORCE: ${{ inputs.force }}
+          MARCH: ${{ inputs.march }}
         run: |
           tag="$INPUT_TAG"
           if [ -z "$tag" ]; then
             tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [ "$FORCE" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          echo "march=$MARCH" >> "$GITHUB_OUTPUT"
+          if [ -n "$MARCH" ]; then
+            echo "Building $tag with -march=$MARCH, not to be published."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [ "$FORCE" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "Release $tag already published, nothing to do."
             echo "build=false" >> "$GITHUB_OUTPUT"
           else
@@ -60,7 +70,7 @@ jobs:
           fi
 
   build:
-    name: Build ${{ needs.check.outputs.tag }}
+    name: Build ${{ needs.check.outputs.tag }} ${{ needs.check.outputs.march }}
     needs: check
     if: needs.check.outputs.build == 'true'
     # Oldest supported LTS, as upstream, so the AppImage's glibc floor stays at Ubuntu 22.04 / Debian 12.
@@ -71,6 +81,7 @@ jobs:
       actions: write # sccache's GitHub Actions cache
     env:
       TAG: ${{ needs.check.outputs.tag }}
+      MARCH: ${{ needs.check.outputs.march }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -152,7 +163,26 @@ jobs:
           CMAKE_C_COMPILER_LAUNCHER: sccache
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
           XE_BUILD_VERSION: ${{ env.TAG }}
-        run: ./xenia-build.py build --config=Release
+        run: |
+          # CMake takes CFLAGS and CXXFLAGS as its initial flags, on top of which Xenia adds its own (-O3, ThinLTO).
+          if [ -n "$MARCH" ]; then
+            export CFLAGS="-march=$MARCH" CXXFLAGS="-march=$MARCH"
+          fi
+          ./xenia-build.py build --config=Release
+
+      # How the host code does its atomics: calls to the helpers that pick an instruction at run time (ARMv8.0), or
+      # LSE instructions inline (ARMv8.1 and later, as -march may allow). The JIT picks its own at run time.
+      - name: Atomics
+        working-directory: xenia
+        run: |
+          code=$(mktemp)
+          llvm-objdump-21 -d --no-show-raw-insn build/bin/Linux/Release/xenia_edge > "$code"
+          {
+            echo "### Atomics in xenia_edge (-march=${MARCH:-default})"
+            echo "- calls to outline helpers: $(grep -cE 'bl\s.*<__aarch64_(cas|swp|ldadd|ldclr|ldeor|ldset)' "$code")"
+            echo "- inline LSE instructions: $(grep -cE '\s(cas|swp|ldadd|ldclr|ldeor|ldset)(a|l|al)?[bh]?\s' "$code")"
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm "$code"
 
       - name: Package AppImage
         working-directory: xenia
@@ -177,7 +207,11 @@ jobs:
             --output appimage
 
           mkdir -p ../release
-          mv "$(ls -1 *.AppImage | head -n1)" "../release/xenia_edge_${TAG}_linux_aarch64.AppImage"
+          variant=""
+          if [ -n "$MARCH" ]; then
+            variant="_march-${MARCH//+/-}"
+          fi
+          mv "$(ls -1 *.AppImage | head -n1)" "../release/xenia_edge_${TAG}_linux_aarch64${variant}.AppImage"
           chmod +x ../release/*.AppImage
           cp LICENSE ../release/LICENSE
 
@@ -192,6 +226,7 @@ jobs:
   publish:
     name: Publish ${{ needs.check.outputs.tag }}
     needs: [check, build]
+    if: needs.check.outputs.march == ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write

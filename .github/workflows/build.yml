@@ -1,0 +1,185 @@
+name: Build
+
+# Builds the latest has207/xenia-edge release as a Linux aarch64 AppImage and publishes it under the same tag.
+# The build steps follow upstream's Linux job (.github/workflows/build.yml in has207/xenia-edge), on an arm64
+# runner and with aarch64 linuxdeploy.
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Mondays, 04:00 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream release tag to build (empty for the latest)
+        type: string
+        default: ""
+      force:
+        description: Rebuild and replace the release if it already exists
+        type: boolean
+        default: false
+
+env:
+  UPSTREAM: has207/xenia-edge
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - name: Resolve tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $tag already published, nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building $tag."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ needs.check.outputs.tag }}
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    # Oldest supported LTS, as upstream, so the AppImage's glibc floor stays at Ubuntu 22.04 / Debian 12.
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      actions: write # sccache's GitHub Actions cache
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: packaging
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ env.TAG }}
+          path: xenia
+          fetch-depth: 0
+
+      - name: Apply patches
+        working-directory: xenia
+        run: |
+          shopt -s nullglob
+          for p in ../packaging/patches/*.patch; do
+            echo "Applying $p"
+            git apply --verbose "$p"
+          done
+
+      - name: Cache Slang
+        id: cache-slang
+        uses: actions/cache@v5
+        with:
+          path: xenia/.slang
+          key: ${{ runner.os }}-${{ runner.arch }}-slang-${{ hashFiles('xenia/xenia-build.py') }}
+
+      - name: Download Slang
+        if: steps.cache-slang.outputs.cache-hit != 'true'
+        working-directory: xenia
+        run: ./xenia-build.py slang
+
+      - name: Setup
+        timeout-minutes: 20
+        working-directory: xenia
+        run: |
+          UBUNTU_BASE=$(lsb_release -cs)
+          sudo cp .github/apt-keys/*.asc /etc/apt/trusted.gpg.d/
+          sudo apt-add-repository --no-update "deb http://apt.llvm.org/${UBUNTU_BASE}/ llvm-toolchain-${UBUNTU_BASE}-21 main"
+          # jammy's libstdc++ (GCC 12) does not compile with Clang 21; upstream uses g++-14's.
+          echo "deb https://ppa.launchpadcontent.net/ubuntu-toolchain-r/test/ubuntu ${UBUNTU_BASE} main" \
+            | sudo tee /etc/apt/sources.list.d/ubuntu-toolchain-r-test.list > /dev/null
+          printf '%s\n' \
+            'Acquire::Languages "none";' \
+            'Acquire::Retries "3";' \
+            'Acquire::http::Timeout "30";' \
+            'Acquire::https::Timeout "30";' \
+            | sudo tee /etc/apt/apt.conf.d/99ci > /dev/null
+
+          sudo apt-get -y update
+          sudo apt-get -y install --no-install-recommends clang-21 lld-21 libclang-rt-21-dev llvm-21
+          sudo apt-get -y install g++-14 libgtk-3-dev libx11-xcb-dev ninja-build cmake libfontconfig1-dev libxtst-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libcurl4-openssl-dev \
+            libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxkbcommon-dev \
+            libxfixes-dev file
+
+          mkdir -p ~/linuxdeploy
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-aarch64.AppImage \
+            -O ~/linuxdeploy/linuxdeploy
+          wget -q https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-aarch64.AppImage \
+            -O ~/linuxdeploy/linuxdeploy-plugin-appimage
+          chmod +x ~/linuxdeploy/*
+          echo "$HOME/linuxdeploy" >> "$GITHUB_PATH"
+
+          git submodule update --init --depth=1 -j"$(nproc)" \
+            $(grep -oP '(?<=path = )(?!third_party\/DirectXShaderCompiler).+' .gitmodules)
+          ./xenia-build.py fetchdata
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.10
+
+      - name: Build
+        working-directory: xenia
+        env:
+          CC: clang-21
+          CXX: clang++-21
+          SCCACHE_GHA_ENABLED: "true"
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+          XE_BUILD_VERSION: ${{ env.TAG }}
+        run: ./xenia-build.py build --config=Release
+
+      - name: Package AppImage
+        working-directory: xenia
+        env:
+          # The runner may lack FUSE; run linuxdeploy and its plugin without mounting them.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          binary=build/bin/Linux/Release/xenia_edge
+          if ! file "$binary" | grep -q "ARM aarch64"; then
+            echo "::error::$binary is not an aarch64 executable: $(file "$binary")"
+            exit 1
+          fi
+          appdir=appdir/xenia_edge
+          for size in 16 32 48 64 128 256 512 1024; do
+            mkdir -p "$appdir/usr/share/icons/hicolor/${size}x${size}/apps"
+            cp "assets/icon/${size}.png" "$appdir/usr/share/icons/hicolor/${size}x${size}/apps/xenia_edge.png"
+          done
+          linuxdeploy --appdir "$appdir" \
+            --executable "$binary" \
+            --desktop-file assets/xenia_edge.desktop \
+            --icon-file assets/icon/256.png \
+            --output appimage
+
+          mkdir -p ../release
+          mv "$(ls -1 *.AppImage | head -n1)" "../release/xenia_edge_${TAG}_linux_aarch64.AppImage"
+          chmod +x ../release/*.AppImage
+          cp LICENSE ../release/LICENSE
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$TAG" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Xenia Edge $TAG (Linux aarch64, unofficial)" \
+            --notes "Unofficial Linux aarch64 build of [$UPSTREAM@$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG). Report problems here, not upstream."

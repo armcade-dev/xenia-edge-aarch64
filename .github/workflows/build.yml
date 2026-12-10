@@ -18,12 +18,16 @@ on:
         type: boolean
         default: false
       march:
-        description: Build a variant with -march=<this> (e.g. armv8.2-a+rcpc+dotprod+fp16) as an artifact, unpublished
+        description: Build a variant with -march=<this> instead of the default (e.g. armv8-a) as an artifact, unpublished
         type: string
         default: ""
 
 env:
   UPSTREAM: has207/xenia-edge
+  # The CPU the host code is compiled for: ARMv8.2-A, which every handheld able to run Xbox 360 games has (Snapdragon
+  # 845 and later, RK3588), with LSE atomics inline instead of calls choosing them at run time. Left out: ARMv8.0 cores
+  # (Cortex-A53, A72). The JIT picks its own instructions at run time.
+  DEFAULT_MARCH: armv8.2-a+rcpc+dotprod+fp16
 
 jobs:
   check:
@@ -81,7 +85,7 @@ jobs:
       actions: write # sccache's GitHub Actions cache
     env:
       TAG: ${{ needs.check.outputs.tag }}
-      MARCH: ${{ needs.check.outputs.march }}
+      VARIANT: ${{ needs.check.outputs.march }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -165,9 +169,8 @@ jobs:
           XE_BUILD_VERSION: ${{ env.TAG }}
         run: |
           # CMake takes CFLAGS and CXXFLAGS as its initial flags, on top of which Xenia adds its own (-O3, ThinLTO).
-          if [ -n "$MARCH" ]; then
-            export CFLAGS="-march=$MARCH" CXXFLAGS="-march=$MARCH"
-          fi
+          march="${VARIANT:-$DEFAULT_MARCH}"
+          export CFLAGS="-march=$march" CXXFLAGS="-march=$march"
           ./xenia-build.py build --config=Release
 
       # How the host code does its atomics: calls to the helpers that pick an instruction at run time (ARMv8.0), or
@@ -178,7 +181,7 @@ jobs:
           code=$(mktemp)
           llvm-objdump-21 -d --no-show-raw-insn build/bin/Linux/Release/xenia_edge > "$code"
           {
-            echo "### Atomics in xenia_edge (-march=${MARCH:-default})"
+            echo "### Atomics in xenia_edge (-march=${VARIANT:-$DEFAULT_MARCH})"
             echo "- calls to outline helpers: $(grep -cE 'bl\s.*<__aarch64_(cas|swp|ldadd|ldclr|ldeor|ldset)' "$code")"
             echo "- inline LSE instructions: $(grep -cE '\s(cas|swp|ldadd|ldclr|ldeor|ldset)(a|l|al)?[bh]?\s' "$code")"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -208,8 +211,8 @@ jobs:
 
           mkdir -p ../release
           variant=""
-          if [ -n "$MARCH" ]; then
-            variant="_march-${MARCH//+/-}"
+          if [ -n "$VARIANT" ]; then
+            variant="_march-${VARIANT//+/-}"
           fi
           mv "$(ls -1 *.AppImage | head -n1)" "../release/xenia_edge_${TAG}_linux_aarch64${variant}.AppImage"
           chmod +x ../release/*.AppImage
@@ -248,4 +251,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target main \
             --title "Xenia Edge $TAG (Linux aarch64, unofficial)" \
-            --notes "Unofficial Linux aarch64 build of [$UPSTREAM@$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG). Report problems here, not upstream."
+            --notes "Unofficial Linux aarch64 build of [$UPSTREAM@$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG), for ARMv8.2-A CPUs (\`-march=$DEFAULT_MARCH\`). Report problems here, not upstream."

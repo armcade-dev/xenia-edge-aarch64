@@ -24,7 +24,9 @@ runner with upstream's own Linux build steps and publishes it here under the sam
 
 To build now, or a given tag: Actions → Build → Run workflow (`force` replaces an existing release).
 
-`patches/*.patch`, if any, are applied with `git apply` before building. There are none: the build is upstream's code.
+`patches/*.patch` are applied with `git apply` before building; a patch that no longer applies fails the build, so a
+new release is never published without it. There is one: the About dialog says the build is this unofficial one and
+where to report its problems. Otherwise the build is upstream's code.
 
 The run also re-enables the workflow, since GitHub disables scheduled workflows after 60 days without activity.
 

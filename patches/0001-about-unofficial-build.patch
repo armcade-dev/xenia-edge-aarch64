@@ -1,0 +1,26 @@
+From 55d5b8ef7c884d81db8c32d917710507e3e4f7ba Mon Sep 17 00:00:00 2001
+From: Endika Gutierrez <endika@armcade.dev>
+Date: Thu, 10 Dec 2026 17:27:42 +0000
+Subject: [PATCH] Mark the About dialog as Armcade's unofficial aarch64 build
+
+---
+ src/xenia/app/emulator_window.cc | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/xenia/app/emulator_window.cc b/src/xenia/app/emulator_window.cc
+index 46fb8736d..899d05ad7 100644
+--- a/src/xenia/app/emulator_window.cc
++++ b/src/xenia/app/emulator_window.cc
+@@ -3766,7 +3766,11 @@ void EmulatorWindow::ShowAbout() {
+   info.SetVersion(wxString::Format("%s@%s (%s)", XE_BUILD_BRANCH,
+                                    XE_BUILD_COMMIT_SHORT, XE_BUILD_DATE));
+ #endif
+-  info.SetDescription(_("Experimental fork of Xenia Canary."));
++  info.SetDescription(
++      _("Experimental fork of Xenia Canary.") +
++      "\n\nUnofficial Linux aarch64 build by Armcade. Report problems at "
++      "https://github.com/armcade-dev/xenia-edge-aarch64/issues, not to Xenia "
++      "Edge.");
+ 
+   auto* wx_window = static_cast<ui::WxWindow*>(window_.get());
+   wxWindow* parent = wx_window ? wx_window->frame() : nullptr;

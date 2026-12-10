@@ -199,28 +199,18 @@ jobs:
       TAG: ${{ needs.check.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
       - uses: actions/download-artifact@v8
         with:
           name: release
           path: release
 
-      # The tag goes on the newest commit that leaves .github/ alone: GITHUB_TOKEN may not create a ref on a commit
-      # that changes workflows (the first publish failed with 403 on one).
-      - name: Tag
-        run: |
-          sha=$(git log --format=%H | while read -r c; do
-            git diff-tree --no-commit-id --name-only -r --root "$c" | grep -q '^\.github/' || { echo "$c"; break; }
-          done)
-          gh release delete "$TAG" --cleanup-tag --yes 2>/dev/null || true
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$sha"
-
+      # GITHUB_TOKEN may only create a tag on the head of the branch (403 on any older commit), so GitHub tags the
+      # head of main at publish time, not the commit the run started from.
       - name: Release
         run: |
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
           gh release create "$TAG" release/* \
-            --verify-tag \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
             --title "Xenia Edge $TAG (Linux aarch64, unofficial)" \
             --notes "Unofficial Linux aarch64 build of [$UPSTREAM@$TAG](https://github.com/$UPSTREAM/releases/tag/$TAG). Report problems here, not upstream."
